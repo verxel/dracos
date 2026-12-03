@@ -1,0 +1,220 @@
+package agent
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/verxel/dracos/db"
+	"github.com/verxel/dracos/guard"
+	"github.com/verxel/dracos/intercept"
+	"github.com/verxel/dracos/norma/agentcore"
+	"github.com/verxel/dracos/norma/llm"
+	"github.com/verxel/dracos/norma/permission"
+	actool "github.com/verxel/dracos/norma/tool"
+	"github.com/verxel/dracos/norma/transcript"
+)
+
+// ChatAgent is the generic, task-independent conversational runner behind the chat
+// page. It generalizes MainAgent.Chat: any agent (built-in OR a custom one, by
+// key) can be chatted with, multi-turn history resumed from the transcript. It is
+// a PURE ASSISTANT — base tools are the SDK DefaultTools (Bash/Read/Write/Edit/
+// LS/Glob/Grep) plus whatever skills/MCP the key is made visible; NO pentest
+// graph/task context is injected (that stays exclusive to MainAgent).
+type ChatAgent struct {
+	prov           llm.Provider
+	model          string
+	workDir        string
+	tx             *transcript.Store
+	window         int
+	proxyAddr      string
+	proxyCACert    string
+	webSearch      WebSearchOpts
+	guard          *guard.Guard // optional; nil disables intercept hooks for chat
+	nonStreamingFn func() bool  // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn   func() bool  // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn    func() int   // resolver: per-reply output cap (nil/0 = send no cap)
+}
+
+func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
+	return &ChatAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window}
+}
+
+// SetNonStreaming wires a resolver deciding whether chat runs use the
+// non-streaming model path (true = non-streaming). nil/unset = streaming.
+func (c *ChatAgent) SetNonStreaming(fn func() bool) { c.nonStreamingFn = fn }
+
+func (c *ChatAgent) nonStreaming() bool { return c.nonStreamingFn != nil && c.nonStreamingFn() }
+
+// SetNoaEnabled wires a resolver deciding whether chat runs use the experimental
+// noa context-compression mechanism. nil/unset = off (built-in compaction). Read
+// per run so the settings toggle takes effect without rebuilding the agent.
+func (c *ChatAgent) SetNoaEnabled(fn func() bool) { c.noaEnabledFn = fn }
+
+// SetMaxTokens wires a resolver for the per-reply output cap. nil/unset or 0 =
+// send no cap and let the endpoint decide. Read per run, like nonStreaming.
+func (c *ChatAgent) SetMaxTokens(fn func() int) { c.maxTokensFn = fn }
+
+func (c *ChatAgent) maxTokens() int {
+	if c.maxTokensFn == nil {
+		return 0
+	}
+	return c.maxTokensFn()
+}
+
+// SetProxy points the chat agent's WebFetch/Bash at the recording proxy plus the
+// CA cert it trusts (empty addr = direct). Kept for parity with the other agents.
+func (c *ChatAgent) SetProxy(addr, caCert string) { c.proxyAddr, c.proxyCACert = addr, caCert }
+
+// SetWebSearch selects the web_search backend for the chat agent (off by default).
+func (c *ChatAgent) SetWebSearch(o WebSearchOpts) { c.webSearch = o }
+
+// SetGuard attaches a guard (with user-configured intercept rules) to this chat
+// agent. Must be called before Chat; safe to call multiple times.
+func (c *ChatAgent) SetGuard(g *guard.Guard) { c.guard = g }
+
+// chatWorkDirSpec returns a working-directory notice appended to every chat
+// agent's system prompt. Mirrors artifactSpec but without pentest-specific
+// wording such as payload or captured response bodies would be odd in a general assistant.
+func chatWorkDirSpec(workDir string) string {
+	return "\n\n**File output rules**: Write all files to the working directory " + workDir + " (the default CWD; use relative paths or this absolute path). Do not write to /tmp or other absolute paths."
+}
+
+// chatSystem preserves the role default if its stored template is missing or invalid.
+// Every chat agent, built-in or custom, can read target-derived content through
+// WebFetch or Bash, so all of them get the code-owned untrusted-content tail
+// after the editable body.
+func chatSystem(agentKey, dataDir, workDir string) string {
+	def := DefaultAssistantPrompt
+	switch agentKey {
+	case "auto":
+		def = autoDefaultTmpl
+	case "pentest":
+		def = pentestDefaultTmpl
+	case "reporter":
+		def = ReporterDefaultPrompt
+	case "retester":
+		def = RetesterDefaultPrompt
+	}
+	body := renderSystem(agentKey, def, chatVars{DataDir: dataDir, Now: nowStr()})
+	body += untrustedContentTail(body)
+	return body + chatWorkDirSpec(workDir) + noiseProfileBlock()
+}
+
+func (c *ChatAgent) nativeOllama() bool {
+	nativeOllamaResolversMu.RLock()
+	fn := nativeOllamaResolvers[c]
+	nativeOllamaResolversMu.RUnlock()
+	return fn != nil && fn()
+}
+
+// chatVars carries the runtime variables a custom agent's prompt may reference.
+// DataDir (server data root) + Now (server wall-clock, refreshed each turn) are the
+// universal ones; any other {{.X}} fails to render and falls back to
+// DefaultAssistantPrompt.
+type chatVars struct{ DataDir, Now string }
+
+// Chat runs ONE turn of a conversation with the agent identified by agentKey,
+// resuming prior history keyed by sessionID. maxTurns is the per-turn agent step
+// budget (0 = unlimited). maxDuration is the wall-clock run budget per turn
+// (0 = unlimited); the timer resets each time Chat is called, so a new user
+// message always starts a fresh countdown. webSearch gates network search for
+// THIS agent (the global backend/key still come from the chat agent's config,
+// but each agent decides on/off). emit receives each execution step (thinking /
+// tool_use / tool_result / text / result), tagged with the agent key as the
+// worker lane.
+func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) (string, error) {
+	// gate the global web-search opts by this agent's own flag.
+	ws := c.webSearch
+	if !webSearch {
+		ws.Enabled = false
+	}
+
+	// Per-session working directory: <workDir>/sessions/<sessionID>/
+	// Isolates file writes across conversations, mirroring how workers use i<intentID>/.
+	sessionWorkDir := filepath.Join(c.workDir, "sessions", sessionID)
+	_ = os.MkdirAll(sessionWorkDir, 0o755)
+	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
+
+	// Pure assistant: DefaultTools as the base; AugmentTools layers in the key's
+	// visible skills/MCP and lets the DB tools table filter/override. DefaultTools
+	// have no tools-table rows, so they always pass through.
+	base := actool.DefaultTools()
+	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
+	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
+	defer cleanup()
+
+	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)
+	opts := agentcore.Options{
+		Provider:        c.prov,
+		SystemPrompt:    system,
+		DynamicBoundary: boundary,
+		Tools:           withWebFetch(ctx, tools, c.proxyAddr, c.proxyCACert), // WebFetch: routed through the recording proxy for tracing; loads the proxy CA to verify MITM-resigned HTTPS certificates; every redirect hop is gated
+		DeferredTools:   def.Deferred,
+		UnlockSet:       def.Unlock,
+		PermissionMode:  permission.ModeBypass,
+		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
+		// WebSearchProxy is a separate egress proxy (http/https/socks5), unrelated to the MITM proxy that records traffic; empty means direct.
+		EnableWebSearch:       ws.Enabled,
+		WebSearchBackend:      ws.Backend,
+		BraveSearchAPIKey:     ws.BraveKey,
+		TavilySearchAPIKey:    ws.TavilyKey,
+		DeepSeekSearchBaseURL: ws.DeepSeekBaseURL,
+		DeepSeekSearchAPIKey:  ws.DeepSeekAPIKey,
+		DeepSeekSearchModel:   ws.DeepSeekModel,
+		WebSearchProxy:        ws.Proxy,
+		BashEnv:               proxyEnv(c.proxyAddr, c.proxyCACert), // Bash subcommands use the proxy and trust the CA by default
+		WorkingDir:            sessionWorkDir,
+		MaxTurns:              maxTurns,
+		MaxDuration:           maxDuration,
+		Compaction:            compactionConfig(c.window),
+		Todos:                 actool.NewTodoStore(),
+		// large tool output spills to cmd-output/ under the session dir.
+		// Truncation limit uses the SDK default (30000 characters from tool.Capture).
+		ToolOutputDir: filepath.Join(sessionWorkDir, "cmd-output"),
+		// Budget hit (step count) → SDK runs wrap-up: outputs a one-sentence summary. Prompt and wrap-up rounds are editable per agent key in the backend
+		// (one per custom agent; blank/0 uses the general default: 10 rounds).
+		Settlement:   wrapupSettlement(agentKey, nil),
+		NonStreaming: c.nonStreaming(), // Use Provider.Complete when this profile selects non-streaming
+		MaxTokens:    c.maxTokens(),    // 0 = no cap sent, decided by server defaults
+
+		// On by default; DRACOS_UNTRUSTED_BOUNDARY=0 opts out: nonce-frame tool output as untrusted data.
+		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
+	}
+	if c.guard != nil {
+		opts.Hooks = c.guard.Hooks()
+	}
+	if c.tx != nil { // persist raw human↔AI conversation; one accumulating file per thread
+		opts.Transcript = c.tx
+		opts.SessionID = sessionID
+	}
+	// Experimental noa compaction stores persistent archives under <workDir>/noa/<SessionID>.
+	secureWebSearch(&opts, nil)
+	if err := bindChatRunOptions(ctx, &opts); err != nil {
+		return "", err
+	}
+	applyRuntimePolicy(&opts, RuntimePolicy{NativeOllama: c.nativeOllama(), ContextWindow: c.window})
+	noaSessionState := enableNoa(&opts, c.noaEnabledFn, c.workDir, chatNoaSession(ctx, "chat-"+sessionID), noaWarn("chat-"+sessionID))
+	ctx = attachChatContext(ctx, &opts, def, noaSessionState)
+	ctx = attachSideCapture(ctx, &opts)
+	s := agentcore.NewSession(opts)
+	defer s.Close()
+	// reload prior conversation so the agent has context across turns (each Chat is
+	// a fresh session). First turn: no file yet → Resume loads nothing and proceeds.
+	if c.tx != nil {
+		if err := s.Resume(opts.SessionID); err != nil {
+			return "", err
+		}
+	}
+	// re-unlock skill-gated MCPs from prior Skill() calls in the reloaded history so
+	// revealed tools stay callable across the fresh session.
+	seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+	text, _, err := captureRunSession(ctx, s, message, func(r db.Activity) {
+		if emit != nil {
+			r.Worker = agentKey
+			emit(r)
+		}
+	})
+	return text, err
+}
